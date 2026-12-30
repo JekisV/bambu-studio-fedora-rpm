@@ -11,6 +11,10 @@
 
 %global app_prefix /opt/bambu-studio
 
+# FFmpeg 7.0.2 libswscale inline assembly fails with GCC LTO enabled.
+# Apply before RPM expands the build flags for every build section.
+%global _lto_cflags %{nil}
+
 # Separate debuginfo packaging is out of scope for this initial build.
 %global debug_package %{nil}
 
@@ -100,6 +104,22 @@ This package is not affiliated with or endorsed by Bambu Lab.
 %setup -q -n BambuStudio-%{version}
 
 %build
+%set_build_flags
+
+printf 'CFLAGS=%s\n' "$CFLAGS"
+printf 'CXXFLAGS=%s\n' "$CXXFLAGS"
+printf 'LDFLAGS=%s\n' "$LDFLAGS"
+
+# Fail before compiling dependencies if LTO is accidentally reintroduced.
+for flags in "$CFLAGS" "$CXXFLAGS" "$LDFLAGS"; do
+    case " $flags " in
+        *" -flto "*|*" -flto="*|*" -ffat-lto-objects "*)
+            echo "ERROR: LTO flags are still enabled: $flags" >&2
+            exit 1
+            ;;
+    esac
+done
+
 # Dependencies build their individual projects in parallel.
 # Keep the outer dependency build serial to avoid excessive memory use.
 cmake -S deps -B deps-build -G Ninja \
