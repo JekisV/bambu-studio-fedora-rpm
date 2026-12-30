@@ -27,6 +27,12 @@ on:
           - "2"
           - "4"
 
+      publish_release:
+        description: "Publish the four validated files to GitHub Releases"
+        required: true
+        default: true
+        type: boolean
+
 permissions:
   contents: read
 
@@ -150,28 +156,44 @@ jobs:
           echo "GUI, slicing and printer connectivity were not tested."
           CHECK
 
-      - name: Upload packages and source snapshots
+      - name: Prepare exactly four public files
+        run: bash scripts/publish-release.sh prepare
+
+      - name: Upload only the public package set
         uses: actions/upload-artifact@v6
         with:
           name: bambu-studio-fedora45-x86_64-${{ github.run_number }}
-          path: |
-            artifacts/RPMS/
-            artifacts/SRPMS/
-            artifacts/sources/
-            artifacts/bambu-studio.spec
-            artifacts/build-info.txt
-            artifacts/installed-packages.txt
-            artifacts/container-image.json
-            artifacts/SHA256SUMS
+          # The prepare step validates that this directory has exactly:
+          # one versioned RPM, one matching SRPM, build-info.txt, SHA256SUMS.
+          path: publication/
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
 
-      - name: Upload logs
-        if: always()
-        uses: actions/upload-artifact@v6
+  publish:
+    name: Publish the four validated files
+    needs: build
+    if: ${{ needs.build.result == 'success' && inputs.publish_release }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout publication script
+        uses: actions/checkout@v6
         with:
-          name: bambu-studio-fedora45-logs-${{ github.run_number }}
-          path: artifacts/logs/
-          if-no-files-found: warn
-          retention-days: 14
+          persist-credentials: false
+
+      - name: Download the validated public package set
+        uses: actions/download-artifact@v6
+        with:
+          name: bambu-studio-fedora45-x86_64-${{ github.run_number }}
+          path: publication
+
+      - name: Publish RPM, SRPM, build info and checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+          PACKAGE_RELEASE: ${{ inputs.package_release }}
+        run: bash scripts/publish-release.sh publish
