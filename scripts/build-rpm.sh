@@ -173,6 +173,30 @@ dnf -y builddep \
     --define "package_release ${RPM_RELEASE}" \
     "${SPEC}"
 
+# builddep can upgrade libzstd without upgrading the already installed zstd
+# CLI. Update both packages after the dependency transaction, before building.
+dnf -y --refresh upgrade zstd libzstd libzstd-devel
+
+rpm -q zstd libzstd libzstd-devel
+zstd --version
+
+# Exercise the exact compressor used by the spec before a lengthy build.
+ZSTD_TEST_DIR="$(mktemp -d "${WORK}/zstd-check.XXXXXX")"
+printf 'Bambu Studio RPM zstd preflight\n' > "${ZSTD_TEST_DIR}/probe.txt"
+mkdir "${ZSTD_TEST_DIR}/restored"
+
+tar -I 'zstd -3 -T2' \
+    -cf "${ZSTD_TEST_DIR}/probe.tar.zst" \
+    -C "${ZSTD_TEST_DIR}" probe.txt
+
+tar -I 'zstd -d' \
+    -xf "${ZSTD_TEST_DIR}/probe.tar.zst" \
+    -C "${ZSTD_TEST_DIR}/restored"
+
+cmp "${ZSTD_TEST_DIR}/probe.txt" "${ZSTD_TEST_DIR}/restored/probe.txt"
+rm -rf -- "${ZSTD_TEST_DIR}"
+echo "zstd compression/decompression preflight passed."
+
 # Use an isolated, pinned CMake for the initial implementation.
 # Older dependency projects may not configure with the latest CMake.
 python3 -m venv "${WORK}/cmake-venv"
