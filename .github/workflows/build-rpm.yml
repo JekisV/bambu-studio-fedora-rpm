@@ -1,0 +1,177 @@
+---
+name: Build Bambu Studio RPM for Fedora 45
+
+run-name: "Fedora 45 RPM: ${{ inputs.upstream_tag }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Exact tag from bambulab/BambuStudio, without refs/tags/"
+        required: true
+        type: string
+
+      package_release:
+        description: "RPM packaging release number"
+        required: true
+        default: "1"
+        type: string
+
+      build_jobs:
+        description: "Parallel compilation jobs; start with 2"
+        required: true
+        default: "2"
+        type: choice
+        options:
+          - "1"
+          - "2"
+          - "4"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fedora45-rpm-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  FEDORA_IMAGE: fedora:45
+
+jobs:
+  build:
+    name: Build and verify RPM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout packaging repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Prepare output directory and Fedora image
+        run: |
+          set -Eeuo pipefail
+
+          mkdir -p artifacts/logs
+
+          docker pull "$FEDORA_IMAGE"
+          docker image inspect "$FEDORA_IMAGE" \
+            > artifacts/container-image.json
+
+          df -h .
+          free -h
+          docker version
+
+      - name: Build RPM inside Fedora 45
+        env:
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+          PACKAGE_RELEASE: ${{ inputs.package_release }}
+          BUILD_JOBS: ${{ inputs.build_jobs }}
+        run: |
+          set -Eeuo pipefail
+
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/work" \
+            --workdir /work \
+            --env UPSTREAM_TAG \
+            --env PACKAGE_RELEASE \
+            --env BUILD_JOBS \
+            "$FEDORA_IMAGE" \
+            bash scripts/build-rpm.sh
+
+      - name: Verify installation in a clean Fedora 45 container
+        run: |
+          set -Eeuo pipefail
+
+          docker run --rm -i \
+            --volume "$GITHUB_WORKSPACE/artifacts:/artifacts:ro" \
+            "$FEDORA_IMAGE" \
+            bash -s <<'CHECK' 2>&1 | tee artifacts/logs/install-check.log
+          set -Eeuo pipefail
+
+          dnf -y install \
+            ca-certificates \
+            file \
+            glibc-langpack-en \
+            desktop-file-utils
+
+          # Upstream's Fedora guide uses RPM Fusion Free.
+          dnf -y install \
+            "https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-45.noarch.rpm"
+
+          mapfile -d '' packages < <(
+            find /artifacts/RPMS -type f -name '*.rpm' -print0
+          )
+
+          if (( ${#packages[@]} == 0 )); then
+            echo "ERROR: no binary RPM packages found"
+            exit 1
+          fi
+
+          # This first implementation creates unsigned local packages.
+          dnf -y --nogpgcheck install "${packages[@]}"
+
+          rpm -q bambu-studio
+          rpm -V bambu-studio
+
+          test -x /usr/bin/bambu-studio
+          test -x /opt/bambu-studio/bin/bambu-studio
+          test -d /opt/bambu-studio/resources
+
+          desktop-file-validate \
+            /usr/share/applications/bambu-studio.desktop
+
+          export LD_LIBRARY_PATH="/opt/bambu-studio/bin:/opt/bambu-studio"
+
+          while IFS= read -r -d '' path; do
+            description="$(file -b "$path")"
+
+            if [[ "$description" == *ELF* ]] &&
+               [[ "$description" == *"shared object"* ||
+                  "$description" == *"executable"* ]]; then
+              echo "Checking dynamic dependencies: $path"
+
+              ldd "$path" > /tmp/bambu-ldd.txt
+              cat /tmp/bambu-ldd.txt
+
+              if grep -Fq 'not found' /tmp/bambu-ldd.txt; then
+                echo "ERROR: unresolved dynamic dependency: $path"
+                exit 1
+              fi
+            fi
+          done < <(find /opt/bambu-studio -type f -print0)
+
+          echo "Installation and dynamic dependency checks passed."
+          echo "GUI, slicing and printer connectivity were not tested."
+          CHECK
+
+      - name: Upload packages and source snapshots
+        uses: actions/upload-artifact@v6
+        with:
+          name: bambu-studio-fedora45-x86_64-${{ github.run_number }}
+          path: |
+            artifacts/RPMS/
+            artifacts/SRPMS/
+            artifacts/sources/
+            artifacts/bambu-studio.spec
+            artifacts/build-info.txt
+            artifacts/installed-packages.txt
+            artifacts/container-image.json
+            artifacts/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: bambu-studio-fedora45-logs-${{ github.run_number }}
+          path: artifacts/logs/
+          if-no-files-found: warn
+          retention-days: 14
